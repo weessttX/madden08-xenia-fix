@@ -1,4 +1,221 @@
-- name: Install Vulkan SDK and shader tools
+name: Build experimental Madden 08 Xenia fix v2
+'on':
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 120
+    env:
+      POWERSHELL_TELEMETRY_OPTOUT: '1'
+    steps:
+      - name: Check out Xenia Canary source
+        uses: actions/checkout@v6
+        with:
+          repository: xenia-canary/xenia-canary
+          ref: dad0401839a4f533ccc3297db30c00069193f3e8
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Apply experimental jersey fix
+        shell: bash
+        run: |
+          cat > madden08-xenia-jersey-fix.patch <<'PATCH'
+          Experimental Xenia Canary D3D12 and Vulkan stacked texture border fix.
+          Adapted from MaddenNFL08-Recompiled:
+          https://github.com/anishchandra24/MaddenNFL08-Recompiled/blob/main/patches/stacked_border.patch
+          Original project fix by anishchandra24 and contributors, commit 32b1903.
+          Target: pinned Canary revision, DXBC and SPIR-V translators.
+          Vulkan changes have not been compiled or gameplay-tested.
+          This is a source-code patch, not a Xenia game patch.
+
+          diff --git a/src/xenia/gpu/dxbc_shader_translator_fetch.cc b/src/xenia/gpu/dxbc_shader_translator_fetch.cc
+          --- a/src/xenia/gpu/dxbc_shader_translator_fetch.cc
+          +++ b/src/xenia/gpu/dxbc_shader_translator_fetch.cc
+          @@ -2201,8 +2201,64 @@
+                       // Release signed_temp.
+                       PopSystemTemp();
+                     }
+                     a_.OpEndIf();
+          +          // Respect border addressing of stacked texture layers, rather than
+          +          // D3D12's clamping of array indices. Fix each sample before the layer
+          +          // interpolation so that a valid adjacent layer stays visible.
+          +          // Based on the MaddenNFL08-Recompiled stacked_border fix.
+          +          if (is_stacked) {
+          +            uint32_t border_temp = PushSystemTemp();
+          +            // X: does the Z addressing mode select a border?
+          +            a_.OpUBFE(dxbc::Dest::R(border_temp, 0b0001), dxbc::Src::LU(3),
+          +                      dxbc::Src::LU(16),
+          +                      RequestTextureFetchConstantWord(tfetch_index, 0));
+          +            a_.OpUGE(dxbc::Dest::R(border_temp, 0b0001),
+          +                     dxbc::Src::R(border_temp, dxbc::Src::kXXXX),
+          +                     dxbc::Src::LU(uint32_t(xenos::ClampMode::kClampToBorder)));
+          +            // Y: last valid stacked layer (stored depth minus one).
+          +            a_.OpUBFE(dxbc::Dest::R(border_temp, 0b0010), dxbc::Src::LU(6),
+          +                      dxbc::Src::LU(26),
+          +                      RequestTextureFetchConstantWord(tfetch_index, 2));
+          +            a_.OpUToF(dxbc::Dest::R(border_temp, 0b0010),
+          +                      dxbc::Src::R(border_temp, dxbc::Src::kYYYY));
+          +            // Z/W: layer is below zero or beyond the last valid layer.
+          +            a_.OpLT(dxbc::Dest::R(border_temp, 0b0100),
+          +                    dxbc::Src::R(coord_and_sampler_temp, dxbc::Src::kZZZZ),
+          +                    dxbc::Src::LF(0.0f));
+          +            a_.OpLT(dxbc::Dest::R(border_temp, 0b1000),
+          +                    dxbc::Src::R(border_temp, dxbc::Src::kYYYY),
+          +                    dxbc::Src::R(coord_and_sampler_temp, dxbc::Src::kZZZZ));
+          +            a_.OpOr(dxbc::Dest::R(border_temp, 0b0100),
+          +                    dxbc::Src::R(border_temp, dxbc::Src::kZZZZ),
+          +                    dxbc::Src::R(border_temp, dxbc::Src::kWWWW));
+          +            a_.OpAnd(dxbc::Dest::R(border_temp, 0b0001),
+          +                     dxbc::Src::R(border_temp, dxbc::Src::kXXXX),
+          +                     dxbc::Src::R(border_temp, dxbc::Src::kZZZZ));
+          +            // Y: border color. Limit the override to known black/white
+          +            // colors rather than guessing the two YCbCr border formats.
+          +            a_.OpUBFE(dxbc::Dest::R(border_temp, 0b0010), dxbc::Src::LU(2),
+          +                      dxbc::Src::LU(0),
+          +                      RequestTextureFetchConstantWord(tfetch_index, 5));
+          +            a_.OpULT(dxbc::Dest::R(border_temp, 0b0100),
+          +                     dxbc::Src::R(border_temp, dxbc::Src::kYYYY),
+          +                     dxbc::Src::LU(2));
+          +            a_.OpAnd(dxbc::Dest::R(border_temp, 0b0001),
+          +                     dxbc::Src::R(border_temp, dxbc::Src::kXXXX),
+          +                     dxbc::Src::R(border_temp, dxbc::Src::kZZZZ));
+          +            a_.OpIEq(dxbc::Dest::R(border_temp, 0b0010),
+          +                     dxbc::Src::R(border_temp, dxbc::Src::kYYYY),
+          +                     dxbc::Src::LU(uint32_t(xenos::BorderColor::k_ABGR_White)));
+          +            a_.OpAnd(dxbc::Dest::R(border_temp, 0b0010),
+          +                     dxbc::Src::R(border_temp, dxbc::Src::kYYYY),
+          +                     dxbc::Src::LF(1.0f));
+          +            a_.OpMovC(
+          +                dxbc::Dest::R(layer_value_temp, used_result_nonzero_components),
+          +                dxbc::Src::R(border_temp, dxbc::Src::kXXXX),
+          +                dxbc::Src::R(border_temp, dxbc::Src::kYYYY),
+          +                dxbc::Src::R(layer_value_temp));
+          +            PopSystemTemp();
+          +          }
+                     if (layer) {
+                       assert_true(layer_value_temp != system_temp_result_);
+                       // Interpolate between the two layers.
+                       a_.OpAdd(
+          diff --git a/src/xenia/gpu/spirv_shader_translator_fetch.cc b/src/xenia/gpu/spirv_shader_translator_fetch.cc
+          --- a/src/xenia/gpu/spirv_shader_translator_fetch.cc
+          +++ b/src/xenia/gpu/spirv_shader_translator_fetch.cc
+          @@ -2290,6 +2290,76 @@
+                           image_2d_array_or_cube_unsigned, image_2d_array_or_cube_signed,
+                           sampler, is_any_unsigned, is_any_signed,
+                           sample_result_unsigned_stacked, sample_result_signed_stacked);
+          +            // Vulkan array sampling clamps the layer index rather than using
+          +            // the guest's Z border color. Emulate the black/white Z border for
+          +            // stacked textures, before filtering between adjacent layers.
+          +            auto load_stacked_fetch_word = [&](uint32_t word) {
+          +              id_vector_temp_.clear();
+          +              id_vector_temp_.push_back(const_int_0_);
+          +              id_vector_temp_.push_back(builder_->makeIntConstant(
+          +                  int((fetch_constant_word_0_index + word) >> 2)));
+          +              id_vector_temp_.push_back(builder_->makeIntConstant(
+          +                  int((fetch_constant_word_0_index + word) & 3)));
+          +              return builder_->createLoad(builder_->createAccessChain(
+          +                  spv::StorageClassUniform, uniform_fetch_constants_,
+          +                  id_vector_temp_), spv::NoPrecision);
+          +            };
+          +            spv::Id stacked_clamp_z = builder_->createTriOp(
+          +                spv::OpBitFieldUExtract, type_uint_,
+          +                load_stacked_fetch_word(0), builder_->makeUintConstant(16),
+          +                builder_->makeUintConstant(3));
+          +            spv::Id stacked_clamp_border = builder_->createBinOp(
+          +                spv::OpUGreaterThanEqual, type_bool_, stacked_clamp_z,
+          +                builder_->makeUintConstant(
+          +                    uint32_t(xenos::ClampMode::kClampToBorder)));
+          +            spv::Id stacked_max_layer = builder_->createUnaryOp(
+          +                spv::OpConvertUToF, type_float_,
+          +                builder_->createTriOp(
+          +                    spv::OpBitFieldUExtract, type_uint_,
+          +                    load_stacked_fetch_word(2), builder_->makeUintConstant(26),
+          +                    builder_->makeUintConstant(6)));
+          +            spv::Id stacked_border_color = builder_->createTriOp(
+          +                spv::OpBitFieldUExtract, type_uint_,
+          +                load_stacked_fetch_word(5), builder_->makeUintConstant(0),
+          +                builder_->makeUintConstant(2));
+          +            spv::Id stacked_known_border = builder_->createBinOp(
+          +                spv::OpLogicalAnd, type_bool_, stacked_clamp_border,
+          +                builder_->createBinOp(spv::OpULessThan, type_bool_,
+          +                                      stacked_border_color,
+          +                                      builder_->makeUintConstant(2)));
+          +            spv::Id stacked_white = builder_->createBinOp(
+          +                spv::OpIEqual, type_bool_, stacked_border_color,
+          +                builder_->makeUintConstant(
+          +                    uint32_t(xenos::BorderColor::k_ABGR_White)));
+          +            spv::Id stacked_border_value = builder_->createTriOp(
+          +                spv::OpSelect, type_float4_,
+          +                builder_->smearScalar(spv::NoPrecision, stacked_white,
+          +                                      type_bool4_),
+          +                const_float4_1_, const_float4_0_);
+          +            auto apply_stacked_border = [&](spv::Id layer,
+          +                                            spv::Id& unsigned_result,
+          +                                            spv::Id& signed_result) {
+          +              spv::Id out_of_range = builder_->createBinOp(
+          +                  spv::OpLogicalOr, type_bool_,
+          +                  builder_->createBinOp(spv::OpFOrdLessThan, type_bool_,
+          +                                        layer, builder_->makeFloatConstant(0.0f)),
+          +                  builder_->createBinOp(spv::OpFOrdLessThan, type_bool_,
+          +                                        stacked_max_layer, layer));
+          +              spv::Id select_border = builder_->smearScalar(
+          +                  spv::NoPrecision,
+          +                  builder_->createBinOp(spv::OpLogicalAnd, type_bool_,
+          +                                        stacked_known_border, out_of_range),
+          +                  type_bool4_);
+          +              unsigned_result = builder_->createTriOp(
+          +                  spv::OpSelect, type_float4_, select_border,
+          +                  stacked_border_value, unsigned_result);
+          +              signed_result = builder_->createTriOp(
+          +                  spv::OpSelect, type_float4_, select_border,
+          +                  stacked_border_value, signed_result);
+          +            };
+          +            apply_stacked_border(layer_0_coordinate,
+          +                                 sample_result_unsigned_stacked,
+          +                                 sample_result_signed_stacked);
+                       // Sample the second layer if linear filtering is potentially needed
+                       // (conditionally or unconditionally, depending on whether the
+                       // filter needs to be chosen at runtime), and filter.
+          @@ -2330,8 +2400,26 @@
+                             image_2d_array_or_cube_unsigned,
+                             image_2d_array_or_cube_signed, sampler, is_any_unsigned,
+                             is_any_signed, sample_result_unsigned_stacked_filtered,
+          -                  sample_result_signed_stacked_filtered, layer_lerp_factor,
+          -                  sample_result_unsigned_stacked, sample_result_signed_stacked);
+          +                  sample_result_signed_stacked_filtered);
+          +              apply_stacked_border(layer_1_coordinate,
+          +                                   sample_result_unsigned_stacked_filtered,
+          +                                   sample_result_signed_stacked_filtered);
+          +              // Interpolate the two border-corrected endpoints.
+          +              auto lerp_stacked_layers = [&](spv::Id first, spv::Id second) {
+          +                spv::Id difference = builder_->createNoContractionBinOp(
+          +                    spv::OpVectorTimesScalar, type_float4_,
+          +                    builder_->createNoContractionBinOp(
+          +                        spv::OpFSub, type_float4_, second, first),
+          +                    layer_lerp_factor);
+          +                return builder_->createNoContractionBinOp(
+          +                    spv::OpFAdd, type_float4_, first, difference);
+          +              };
+          +              sample_result_unsigned_stacked_filtered = lerp_stacked_layers(
+          +                  sample_result_unsigned_stacked,
+          +                  sample_result_unsigned_stacked_filtered);
+          +              sample_result_signed_stacked_filtered = lerp_stacked_layers(
+          +                  sample_result_signed_stacked,
+          +                  sample_result_signed_stacked_filtered);
+                         if (vol_filter_is_linear != spv::NoResult) {
+                           // Get the actual build point after the SampleTexture call for
+                           // phi.
+          PATCH
+          git apply --check madden08-xenia-jersey-fix.patch
+          git apply madden08-xenia-jersey-fix.patch
+          git diff --check
+          git diff --stat
+
+      - name: Install Vulkan SDK and shader tools
         shell: pwsh
         run: |
           if (-not (Test-Path 'C:\VulkanSDK')) {
