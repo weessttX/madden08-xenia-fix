@@ -1,0 +1,158 @@
+name: Build experimental Madden 08 Xenia fix
+'on':
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 120
+    env:
+      POWERSHELL_TELEMETRY_OPTOUT: '1'
+    steps:
+      - name: Check out Xenia Canary source
+        uses: actions/checkout@v6
+        with:
+          repository: xenia-canary/xenia-canary
+          ref: dad0401839a4f533ccc3297db30c00069193f3e8
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Apply experimental jersey fix
+        shell: bash
+        run: |
+          cat > madden08-xenia-jersey-fix.patch <<'PATCH'
+          Experimental Xenia Canary D3D12 stacked texture border fix.
+          Adapted from MaddenNFL08-Recompiled:
+          https://github.com/anishchandra24/MaddenNFL08-Recompiled/blob/main/patches/stacked_border.patch
+          Original project fix by anishchandra24 and contributors, commit 32b1903.
+          Target: canary_experimental DXBC translator as inspected January 1, 2027.
+          Not compiled or gameplay-tested; use only with a separate test build.
+          This is a source-code patch, not a Xenia game patch.
+          
+          diff --git a/src/xenia/gpu/dxbc_shader_translator_fetch.cc b/src/xenia/gpu/dxbc_shader_translator_fetch.cc
+          --- a/src/xenia/gpu/dxbc_shader_translator_fetch.cc
+          +++ b/src/xenia/gpu/dxbc_shader_translator_fetch.cc
+          @@ -2201,8 +2201,64 @@
+                       // Release signed_temp.
+                       PopSystemTemp();
+                     }
+                     a_.OpEndIf();
+          +          // Respect border addressing of stacked texture layers, rather than
+          +          // D3D12's clamping of array indices. Fix each sample before the layer
+          +          // interpolation so that a valid adjacent layer stays visible.
+          +          // Based on the MaddenNFL08-Recompiled stacked_border fix.
+          +          if (is_stacked) {
+          +            uint32_t border_temp = PushSystemTemp();
+          +            // X: does the Z addressing mode select a border?
+          +            a_.OpUBFE(dxbc::Dest::R(border_temp, 0b0001), dxbc::Src::LU(3),
+          +                      dxbc::Src::LU(16),
+          +                      RequestTextureFetchConstantWord(tfetch_index, 0));
+          +            a_.OpUGE(dxbc::Dest::R(border_temp, 0b0001),
+          +                     dxbc::Src::R(border_temp, dxbc::Src::kXXXX),
+          +                     dxbc::Src::LU(uint32_t(xenos::ClampMode::kClampToBorder)));
+          +            // Y: last valid stacked layer (stored depth minus one).
+          +            a_.OpUBFE(dxbc::Dest::R(border_temp, 0b0010), dxbc::Src::LU(6),
+          +                      dxbc::Src::LU(26),
+          +                      RequestTextureFetchConstantWord(tfetch_index, 2));
+          +            a_.OpUToF(dxbc::Dest::R(border_temp, 0b0010),
+          +                      dxbc::Src::R(border_temp, dxbc::Src::kYYYY));
+          +            // Z/W: layer is below zero or beyond the last valid layer.
+          +            a_.OpLT(dxbc::Dest::R(border_temp, 0b0100),
+          +                    dxbc::Src::R(coord_and_sampler_temp, dxbc::Src::kZZZZ),
+          +                    dxbc::Src::LF(0.0f));
+          +            a_.OpLT(dxbc::Dest::R(border_temp, 0b1000),
+          +                    dxbc::Src::R(border_temp, dxbc::Src::kYYYY),
+          +                    dxbc::Src::R(coord_and_sampler_temp, dxbc::Src::kZZZZ));
+          +            a_.OpOr(dxbc::Dest::R(border_temp, 0b0100),
+          +                    dxbc::Src::R(border_temp, dxbc::Src::kZZZZ),
+          +                    dxbc::Src::R(border_temp, dxbc::Src::kWWWW));
+          +            a_.OpAnd(dxbc::Dest::R(border_temp, 0b0001),
+          +                     dxbc::Src::R(border_temp, dxbc::Src::kXXXX),
+          +                     dxbc::Src::R(border_temp, dxbc::Src::kZZZZ));
+          +            // Y: border color. Limit the override to known black/white
+          +            // colors rather than guessing the two YCbCr border formats.
+          +            a_.OpUBFE(dxbc::Dest::R(border_temp, 0b0010), dxbc::Src::LU(2),
+          +                      dxbc::Src::LU(0),
+          +                      RequestTextureFetchConstantWord(tfetch_index, 5));
+          +            a_.OpULT(dxbc::Dest::R(border_temp, 0b0100),
+          +                     dxbc::Src::R(border_temp, dxbc::Src::kYYYY),
+          +                     dxbc::Src::LU(2));
+          +            a_.OpAnd(dxbc::Dest::R(border_temp, 0b0001),
+          +                     dxbc::Src::R(border_temp, dxbc::Src::kXXXX),
+          +                     dxbc::Src::R(border_temp, dxbc::Src::kZZZZ));
+          +            a_.OpIEq(dxbc::Dest::R(border_temp, 0b0010),
+          +                     dxbc::Src::R(border_temp, dxbc::Src::kYYYY),
+          +                     dxbc::Src::LU(uint32_t(xenos::BorderColor::k_ABGR_White)));
+          +            a_.OpAnd(dxbc::Dest::R(border_temp, 0b0010),
+          +                     dxbc::Src::R(border_temp, dxbc::Src::kYYYY),
+          +                     dxbc::Src::LF(1.0f));
+          +            a_.OpMovC(
+          +                dxbc::Dest::R(layer_value_temp, used_result_nonzero_components),
+          +                dxbc::Src::R(border_temp, dxbc::Src::kXXXX),
+          +                dxbc::Src::R(border_temp, dxbc::Src::kYYYY),
+          +                dxbc::Src::R(layer_value_temp));
+          +            PopSystemTemp();
+          +          }
+                     if (layer) {
+                       assert_true(layer_value_temp != system_temp_result_);
+                       // Interpolate between the two layers.
+                       a_.OpAdd(
+          PATCH
+          git apply --check madden08-xenia-jersey-fix.patch
+          git apply madden08-xenia-jersey-fix.patch
+          git diff --check
+          git diff --stat
+          git diff -- src/xenia/gpu/dxbc_shader_translator_fetch.cc
+
+      - name: Install Vulkan SDK and shader tools
+        shell: pwsh
+        run: |
+          if (-not (Test-Path 'C:\VulkanSDK')) {
+            Invoke-WebRequest -Uri 'https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-sdk.exe' -OutFile 'vulkan-sdk.exe'
+            $installer = Start-Process -FilePath '.\vulkan-sdk.exe' -ArgumentList '--accept-licenses','--default-answer','--confirm-command','install' -Wait -PassThru
+            if ($installer.ExitCode -ne 0) { throw "Vulkan SDK installer exited $($installer.ExitCode)" }
+          }
+          $sdk = Get-ChildItem -Path 'C:\VulkanSDK' -Directory | Sort-Object Name -Descending | Select-Object -First 1
+          if (-not $sdk) { throw 'Vulkan SDK not found' }
+          $env:VULKAN_SDK = $sdk.FullName
+          "VULKAN_SDK=$env:VULKAN_SDK" >> $env:GITHUB_ENV
+          "$env:VULKAN_SDK\Bin" >> $env:GITHUB_PATH
+          foreach ($tool in @('glslangValidator','spirv-opt','spirv-dis')) {
+            if (-not (Test-Path "$env:VULKAN_SDK\Bin\$tool.exe")) { throw "Missing shader tool: $tool" }
+          }
+
+      - name: Initialize Xenia submodules
+        shell: pwsh
+        run: |
+          $submodules = (Select-String -CaseSensitive '(?<=path = )(?!third_party/xbyak_aarch64).+' .gitmodules).Matches.Value
+          git submodule update --init --depth=1 -j $env:NUMBER_OF_PROCESSORS $submodules
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Compile Xenia for Windows
+        shell: pwsh
+        run: |
+          python xenia-build.py build --config=Release --target=xenia-app
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify and package the build
+        shell: pwsh
+        run: |
+          $exe = 'build\bin\Windows\Release\xenia_canary.exe'
+          if (-not (Test-Path $exe)) { throw 'Xenia executable not found' }
+          if ((Get-Item $exe).Length -lt 100000) { throw 'Unexpectedly small executable' }
+          New-Item -ItemType Directory -Path 'madden08-test-build' -Force | Out-Null
+          Copy-Item $exe 'madden08-test-build'
+          Copy-Item 'LICENSE','madden08-xenia-jersey-fix.patch' 'madden08-test-build'
+          Get-FileHash -Algorithm SHA256 $exe | Format-List | Out-String | Set-Content 'madden08-test-build\SHA256.txt'
+          git rev-parse HEAD | Set-Content 'madden08-test-build\upstream-commit.txt'
+
+      - name: Upload experimental Windows executable
+        uses: actions/upload-artifact@v7
+        with:
+          name: madden08-xenia-jersey-fix-windows
+          path: madden08-test-build/
+          if-no-files-found: error
+          retention-days: 7
